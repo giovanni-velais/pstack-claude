@@ -25,6 +25,7 @@ import {
   denylistHits,
   mergeFile,
   parseForks,
+  parseUpstream,
   parseRule,
   parseSubstitutions,
   syncComponent,
@@ -41,8 +42,15 @@ afterEach(() => {
 // Bun's child_process reads the environment at startup unless `env` is passed,
 // so each spawn here passes process.env.
 const gitConfigDir = mkdtempSync(join(tmpdir(), "sync-gitconfig-"));
-const savedGitEnv = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+// A developer's own PSTACK_UPSTREAM_CLONE would point the CLI fixtures at the
+// real upstream instead of their fixture repository.
+const savedGitEnv = {
+  GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+  GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+  PSTACK_UPSTREAM_CLONE: process.env.PSTACK_UPSTREAM_CLONE,
+};
 beforeAll(() => {
+  delete process.env.PSTACK_UPSTREAM_CLONE;
   writeFileSync(join(gitConfigDir, "gitconfig"), "");
   process.env.GIT_CONFIG_GLOBAL = join(gitConfigDir, "gitconfig");
   process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -123,14 +131,11 @@ describe("applySubstitutions", () => {
     );
   });
 
-  test("a model default points at the Models section that owns the file, whatever the slug", () => {
+  test("a playbook model default points at poteto-mode's Models section, whatever the slug", () => {
     const line = (slug) => `your configured hillclimb model (default \`${slug}\`)`;
     for (const slug of ["grok-4.7-xhigh-fast", "claude-fable-5-1-thinking-max", "gpt-6-sol-max"]) {
       expect(applySubstitutions(line(slug), RULES.substitutions, "skills/poteto-mode/playbooks/hillclimb.md").text).toBe(
         "your configured hillclimb model (default in poteto-mode's Models section)",
-      );
-      expect(applySubstitutions(line(slug), RULES.substitutions, "skills/reflect/SKILL.md").text).toBe(
-        "your configured hillclimb model (default in [Models](#models))",
       );
     }
     expect(applySubstitutions("(default `true`)", RULES.substitutions, "skills/reflect/SKILL.md").text).toBe(
@@ -157,11 +162,6 @@ describe("applySubstitutions", () => {
   test.each([
     [
       "skills/how/SKILL.md",
-      "Each spawn below names a role line in the `pstack-models.mdc` rule and a default. Set `model` to that line's value, or to the default if the rule or the line is missing.",
-      "Each spawn below names a role line in `pstack-models.md` and a default in [Models](#models). Set `model` to that line's value, or to the default if the sheet or the line is missing.",
-    ],
-    [
-      "skills/how/SKILL.md",
       "If the Task tool rejects a slug, use the default and say so.",
       "If the `Agent` tool rejects a slug, use the default and say so.",
     ],
@@ -171,18 +171,8 @@ describe("applySubstitutions", () => {
       "Once all explorers have returned, spawn one `Agent` subagent to synthesize their findings into one explanation:",
     ],
     [
-      "skills/how/SKILL.md",
-      "- `model`: the `how explorer` line, default `grok-4.7-xhigh-fast`",
-      "- `model`: the `how explorer` line, default in [Models](#models)",
-    ],
-    [
-      "skills/architect/SKILL.md",
-      "Take the runners from the `architect runners` line in the `pstack-models.mdc` rule, in place of the `arena runners` line. If the rule or that line is missing, use",
-      "Take the runners from the `architect runners` line in `pstack-models.md`, in place of the `arena runners` line. If the sheet or that line is missing, use",
-    ],
-    [
       "skills/arena/SKILL.md",
-      "Families go by prefix: `claude-*`, `gpt-*`, and `grok-*`.",
+      "Families go by prefix, and the longest match wins: `claude-fable-*`, `claude-*`, and `gemini-*`, after dropping a leading `cursor-`. Any other slug's family is its text before the first hyphen.",
       "Families go by model name, such as Opus, Fable, or Sonnet.",
     ],
     [
@@ -231,14 +221,9 @@ describe("applySubstitutions", () => {
       "Pick the wake mechanism using Claude Code's `loop` skill (a built-in, not a pstack skill).",
     ],
     [
-      "skills/poteto-mode/SKILL.md",
-      "on an explicit pause, going offline, a Cursor restart, or imminent context compaction.",
-      "on an explicit pause, going offline, a session restart, or imminent context compaction.",
-    ],
-    [
       "skills/poteto-mode/playbooks/babysit.md",
-      'This playbook replaces Cursor\'s built-in babysit skill for these requests, for "address the bugbot comments".',
-      'This playbook replaces the bundled **babysit** skill for these requests, for "address the review-bot comments".',
+      "This playbook replaces Cursor's built-in babysit skill for these requests.",
+      "This playbook replaces the bundled **babysit** skill for these requests.",
     ],
     [
       "agents/poteto-agent.md",
@@ -260,12 +245,64 @@ describe("parseSubstitutions", () => {
     expect(() => parseRule(rule({ pattern: "a", file: "^skills/" }), 0)).toThrow('unknown field "file"');
   });
 
+  test("a null or non-object rule fails naming the entry instead of a bare TypeError", () => {
+    expect(() => parseRule(null, 4)).toThrow("substitutions[4]: must be an object");
+    expect(() => parseRule(undefined, 1)).toThrow("substitutions[1]: must be an object");
+    expect(() => parseRule(["pattern"], 0)).toThrow("substitutions[0]: must be an object");
+    expect(() => parseRule("Cursor", 2)).toThrow("substitutions[2]: must be an object");
+    expect(() => parseSubstitutions({ substitutions: [null], denylist: [] })).toThrow(
+      "substitutions[0]: must be an object",
+    );
+  });
+
+  test("a non-array substitutions or denylist fails naming the field instead of a bare TypeError", () => {
+    expect(() => parseSubstitutions(null)).toThrow("substitutions.json: must be an object");
+    expect(() => parseSubstitutions([])).toThrow("substitutions.json: must be an object");
+    expect(() => parseSubstitutions({})).toThrow("substitutions: must be an array");
+    expect(() => parseSubstitutions({ substitutions: null })).toThrow("substitutions: must be an array");
+    expect(() => parseSubstitutions({ substitutions: {} })).toThrow("substitutions: must be an array");
+    expect(() => parseSubstitutions({ substitutions: [], denylist: null })).toThrow("denylist: must be an array");
+    expect(() => parseSubstitutions({ substitutions: [], denylist: {} })).toThrow("denylist: must be an array");
+    expect(parseSubstitutions({ substitutions: [] })).toEqual({ substitutions: [], denylist: [] });
+  });
+
   test("a rule needs exactly one matcher, a replacement, and a rationale", () => {
     expect(() => parseRule(rule({}), 0)).toThrow("exactly one of a non-empty pattern or regex");
     expect(() => parseRule(rule({ pattern: "a", regex: "a" }), 0)).toThrow("exactly one");
     expect(() => parseRule(rule({ pattern: "" }), 0)).toThrow("exactly one");
     expect(() => parseRule({ pattern: "a", rationale: "fixture" }, 0)).toThrow("needs a replacement string");
     expect(() => parseRule({ pattern: "a", replacement: "X" }, 0)).toThrow("needs a rationale");
+  });
+
+  test("an invalid regex or files regex fails naming the rule and the source", () => {
+    expect(() => parseRule(rule({ regex: "a(" }), 7)).toThrow('substitutions[7]: regex "a(" is not a valid regex');
+    expect(() => parseRule(rule({ pattern: "a", files: "^skills/[" }), 2)).toThrow(
+      'substitutions[2]: files "^skills/[" is not a valid regex',
+    );
+  });
+
+  test("a denylist entry needs exactly one matcher and a hint, and a bad regex names the entry", () => {
+    const empty = { substitutions: [], denylist: [{ hint: "x" }] };
+    expect(() => parseSubstitutions(empty)).toThrow(
+      "denylist[0]: needs exactly one of a non-empty token or regex",
+    );
+    expect(() => parseSubstitutions({ substitutions: [], denylist: [{ token: "a", regex: "a", hint: "x" }] })).toThrow(
+      "exactly one of a non-empty token or regex",
+    );
+    expect(() => parseSubstitutions({ substitutions: [], denylist: [{ token: "", hint: "x" }] })).toThrow(
+      "exactly one of a non-empty token or regex",
+    );
+    expect(() => parseSubstitutions({ substitutions: [], denylist: [{ token: "a" }] })).toThrow("denylist[0]: needs a hint");
+    expect(() => parseSubstitutions({ substitutions: [], denylist: [{ tokn: "a", hint: "x" }] })).toThrow(
+      'denylist[0]: unknown field "tokn"',
+    );
+    expect(() => parseSubstitutions({ substitutions: [], denylist: [{ regex: "a(", hint: "x" }] })).toThrow(
+      'denylist[0]: regex "a(" is not a valid regex',
+    );
+    const { denylist } = parseSubstitutions({ substitutions: [], denylist: [{ token: "Cursor", hint: "rewrite it" }] });
+    expect(denylistHits("f.md", "no\nCursor here\nok", denylist)).toEqual([
+      'f.md:2: "Cursor" — rewrite it',
+    ]);
   });
 
   test("a pattern that contains an earlier rule's pattern fails, since it could never match", () => {
@@ -293,6 +330,29 @@ describe("parseSubstitutions", () => {
   });
 });
 
+describe("parseUpstream", () => {
+  test("a null or non-object root or components map fails naming it instead of a bare TypeError", () => {
+    expect(() => parseUpstream(null)).toThrow("upstream.json: must be an object");
+    expect(() => parseUpstream(undefined)).toThrow("upstream.json: must be an object");
+    expect(() => parseUpstream([])).toThrow("upstream.json: must be an object");
+    expect(() => parseUpstream("x")).toThrow("upstream.json: must be an object");
+    expect(() => parseUpstream({})).toThrow('upstream.json: "components" must be an object');
+    expect(() => parseUpstream({ components: null })).toThrow('upstream.json: "components" must be an object');
+    expect(() => parseUpstream({ components: [] })).toThrow('upstream.json: "components" must be an object');
+    expect(() => parseUpstream({ components: { kit: null } })).toThrow(
+      'upstream.json: component "kit" must be an object',
+    );
+    expect(() => parseUpstream({ components: { kit: [] } })).toThrow(
+      'upstream.json: component "kit" must be an object',
+    );
+    expect(parseUpstream({ components: {} })).toEqual({ components: {} });
+    expect(parseUpstream({ remote: "https://example.invalid", components: { kit: { sha: "abc" } } })).toEqual({
+      remote: "https://example.invalid",
+      components: { kit: { sha: "abc" } },
+    });
+  });
+});
+
 describe("parseForks", () => {
   const components = { kit: { localPath: "plugins/pstack/skills" } };
   const path = "plugins/pstack/skills/s.md";
@@ -315,6 +375,34 @@ describe("parseForks", () => {
     expect(() => parseForks({ other: {} }, components)).toThrow('forks.json: unknown component "other"');
     expect(() => parseForks({ kit: { "tools/s.md": entry } }, components)).toThrow("not under plugins/pstack/skills");
   });
+
+  test("a null or non-object registry or component map fails naming it instead of a bare TypeError", () => {
+    expect(() => parseForks(null, components)).toThrow("forks.json: must be an object");
+    expect(() => parseForks([], components)).toThrow("forks.json: must be an object");
+    expect(() => parseForks({ kit: null }, components)).toThrow("forks.json kit: must be an object");
+    expect(() => parseForks({ kit: [] }, components)).toThrow("forks.json kit: must be an object");
+    expect(parseForks({}, components)).toEqual({});
+    expect(parseForks({ kit: {} }, components).kit).toEqual(new Map());
+  });
+});
+
+test("sync uses repository paths for nested exclusions, scoped rules, and fork ownership", () => {
+  const name = "skills/demo/SKILL.md";
+  const up = tree({ [name]: "upstream", "assets/icons/demo.svg": "icon" });
+  const local = tree({ [name]: "port edit" });
+  const rules = [parseRule({ pattern: "upstream", replacement: "derived", files: "^skills/demo/", rationale: "fixture" })];
+  const exclude = ["assets"];
+  expect(unmatchedRules(rules, [{ dir: up, exclude }])).toEqual([]);
+  const derived = new Set();
+  const report = syncComponent({
+    oldDir: up, newDir: up, localDir: local, rules, exclude, atPin: true, dryRun: true,
+    forks: new Map([[name, {}]]), derive: (rel, text) => { derived.add(rel); return text; },
+  });
+  expect([...derived]).toEqual([name]);
+  expect(report.excluded).toBe(1);
+  expect(report.undeclared).toEqual([]);
+  expect(report.stale).toEqual([]);
+  expect(report.forked.map(({ rel }) => rel)).toEqual([name]);
 });
 
 describe("unmatchedRules", () => {
@@ -1568,9 +1656,10 @@ describe("sync CLI", () => {
     const newSha = commit(newText);
 
     const port = join(root, "port");
-    for (const file of ["sync.mjs", "generate.mjs", "plugin.mjs", "runtimes.mjs", "validate-skills.mjs", "substitutions.json"]) {
-      cpSync(join(import.meta.dir, "../tools", file), join(port, "tools", file));
+    for (const file of ["sync.mjs", "generate.mjs", "plugin.mjs", "runtimes.mjs", "harnesses", "validate-skills.mjs", "substitutions.json"]) {
+      cpSync(join(import.meta.dir, "../tools", file), join(port, "tools", file), { recursive: true });
     }
+    cpSync(join(import.meta.dir, "../installer/lib/harnesses.mjs"), join(port, "installer/lib/harnesses.mjs"));
     symlinkSync(join(import.meta.dir, "../node_modules"), join(port, "node_modules"));
     cpSync(join(import.meta.dir, "../plugins/pstack/models.json"), join(port, "plugins/pstack/models.json"));
     mkdirSync(join(port, "plugins/pstack/skills"));
@@ -1601,8 +1690,100 @@ describe("sync CLI", () => {
     const run = (...flags) => runAt(newSha, ...flags);
     const pin = () => JSON.parse(readFileSync(join(port, "tools/upstream.json"), "utf8")).components.kit.sha;
     const local = () => readFileSync(join(port, "plugins/pstack/skills/s.md"), "utf8");
-    return { oldSha, newSha, scratch, run, runAt, pin, local, port };
+    return { oldSha, newSha, scratch, run, runAt, pin, local, port, upstream };
   }
+
+  test("with PSTACK_UPSTREAM_CLONE, a dry run and --check-rules read that clone, and neither clone the remote nor change the clone", () => {
+    const { port, scratch, oldSha, upstream } = cli({ oldText: "one\n", newText: "one\n", localText: "x\n" });
+    const upstreamJson = join(port, "tools/upstream.json");
+    writeFileSync(upstreamJson, JSON.stringify({ ...JSON.parse(readFileSync(upstreamJson, "utf8")), remote: join(port, "absent") }));
+    writeFileSync(
+      join(port, "tools/substitutions.json"),
+      JSON.stringify({ substitutions: [{ pattern: "one", replacement: "x", rationale: "fixture" }], denylist: [] }),
+    );
+    const sync = (...args) =>
+      spawnSync(process.execPath, [join(port, "tools/sync.mjs"), ...args], {
+        encoding: "utf8",
+        env: { ...process.env, TMPDIR: scratch, PSTACK_UPSTREAM_CLONE: upstream },
+      });
+    // A developer's clone may hold a worktree entry whose directory is gone,
+    // and a sparse checkout. The run must neither prune the one nor inherit the other.
+    const git = (...args) => execFileSync("git", ["-C", upstream, ...args], { encoding: "utf8", env: process.env });
+    git("worktree", "add", "--detach", join(port, "../moved"));
+    rmSync(join(port, "../moved"), { recursive: true, force: true });
+    git("sparse-checkout", "set", "--no-cone", "/README");
+    const worktrees = git("worktree", "list", "--porcelain");
+
+    const dryRun = sync("kit", oldSha, "--dry-run");
+    const rules = sync("--check-rules");
+
+    for (const result of [dryRun, rules]) {
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain("cloning");
+      expect(result.stdout).toStartWith(`reading ${join(port, "absent")} from the clone at ${upstream} ...\n`);
+    }
+    expect(dryRun.stdout).toContain("dry run; unchanged: 1 files, excluded: 0\n");
+    expect(rules.stdout).toContain("ok: each of the 1 substitution rules matches upstream at the pinned SHAs\n");
+    expect(git("worktree", "list", "--porcelain")).toBe(worktrees);
+    expect(readdirSync(scratch).filter((name) => name.startsWith("pstack-"))).toEqual([]);
+  });
+
+  // Upstream force-pushed: no branch or tag reaches the pin, so a clone of the
+  // branches lacks it, but the remote still serves the commit by its SHA.
+  test("with PSTACK_UPSTREAM_CLONE, a pin the clone lacks is fetched from the remote, and the clone stays without it", () => {
+    const { port, scratch, upstream } = cli({ oldText: "one\n", newText: "one\n", localText: "x\n" });
+    const root = join(port, "..");
+    const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: process.env }).trim();
+    const shared = join(root, "shared");
+    execFileSync("git", ["clone", "--no-checkout", upstream, shared], { encoding: "utf8", env: process.env });
+    git(upstream, "checkout", "-b", "gone");
+    writeFileSync(join(upstream, "skills/s.md"), "one\n");
+    git(upstream, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "lost");
+    const lost = git(upstream, "rev-parse", "HEAD");
+    git(upstream, "checkout", "main");
+    git(upstream, "branch", "-D", "gone");
+    git(upstream, "config", "uploadpack.allowAnySHA1InWant", "true");
+    const upstreamJson = join(port, "tools/upstream.json");
+    const spec = JSON.parse(readFileSync(upstreamJson, "utf8"));
+    spec.components.kit.sha = lost;
+    writeFileSync(upstreamJson, JSON.stringify(spec));
+    writeFileSync(
+      join(port, "tools/substitutions.json"),
+      JSON.stringify({ substitutions: [{ pattern: "one", replacement: "x", rationale: "fixture" }], denylist: [] }),
+    );
+    const sync = (...args) =>
+      spawnSync(process.execPath, [join(port, "tools/sync.mjs"), ...args], {
+        encoding: "utf8",
+        env: { ...process.env, TMPDIR: scratch, PSTACK_UPSTREAM_CLONE: shared },
+      });
+
+    const dryRun = sync("kit", lost, "--dry-run");
+    const rules = sync("--check-rules");
+
+    for (const result of [dryRun, rules]) expect(result.status, result.stderr).toBe(0);
+    expect(dryRun.stdout).toContain("dry run; unchanged: 1 files, excluded: 0\n");
+    expect(rules.stdout).toContain("ok: each of the 1 substitution rules matches upstream at the pinned SHAs\n");
+    expect(spawnSync("git", ["-C", shared, "cat-file", "-e", `${lost}^{commit}`]).status).not.toBe(0);
+    expect(readdirSync(scratch).filter((name) => name.startsWith("pstack-"))).toEqual([]);
+  });
+
+  test("with PSTACK_UPSTREAM_CLONE, a pin in neither the clone nor the remote fails with a message that names it", () => {
+    const { port, scratch, upstream } = cli({ oldText: "one\n", newText: "one\n", localText: "x\n" });
+    const missing = "0123456789abcdef0123456789abcdef01234567";
+    const upstreamJson = join(port, "tools/upstream.json");
+    const spec = JSON.parse(readFileSync(upstreamJson, "utf8"));
+    spec.components.kit.sha = missing;
+    writeFileSync(upstreamJson, JSON.stringify(spec));
+
+    const result = spawnSync(process.execPath, [join(port, "tools/sync.mjs"), "--check-rules"], {
+      encoding: "utf8",
+      env: { ...process.env, TMPDIR: scratch, PSTACK_UPSTREAM_CLONE: upstream },
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`commit ${missing} is not in the clone at ${upstream}, and ${upstream} did not serve it`);
+    expect(readdirSync(scratch).filter((name) => name.startsWith("pstack-"))).toEqual([]);
+  });
 
   test("--check-rules fails on a rule that matches nothing at the pin, and passes once it is gone", () => {
     const { port, scratch } = cli({ oldText: "use the Task tool\n", newText: "use the Task tool\n", localText: "" });
